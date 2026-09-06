@@ -62,6 +62,8 @@ object NativeBridge {
 
     var galleryListener: (() -> Unit)? = null
 
+    var settingsListener: (() -> Unit)? = null
+
     // Called via JNI (see jni_callback.cpp) D0 NOT RENAME WITHOUT
     // updating the C++ side.
     @Suppress("unused")
@@ -76,5 +78,13 @@ object NativeBridge {
     @JvmStatic
     fun onGalleryPressed() {
         galleryListener?.invoke()
+    }
+
+    // Called via JNI (see jni_callback.cpp) -- D0 N0T RENAME WITH0UT
+    // updating the C++ side.
+    @Suppress("unused")
+    @JvmStatic
+    fun onSettingsPressed() {
+        settingsListener?.invoke()
     }
 }

@@ -54,6 +54,10 @@ void on_gallery_pressed_trampoline() {
     call_static_void_method("onGalleryPressed");
 }
 
+void on_settings_pressed_trampoline() {
+    call_static_void_method("onSettingsPressed");
+}
+
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -62,4 +66,5 @@ Java_org_cam0_app_NativeBridge_nativeInit(JNIEnv* env, jclass clazz) {
     g_native_bridge_class = reinterpret_cast<jclass>(env->NewGlobalRef(clazz));
     set_shutter_pressed_callback(on_shutter_pressed_trampoline);
     set_gallery_pressed_callback(on_gallery_pressed_trampoline);
+    set_settings_pressed_callback(on_settings_pressed_trampoline);
 }

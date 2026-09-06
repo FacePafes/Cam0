@@ -6,6 +6,7 @@
     <string name="camera_start_failed">Could not start the camera.</string>
     <string name="capture_failed">Failed to capture photo.</string>
     <string name="photo_saved">Photo saved.</string>
+    <string name="photo_saved_unprocessed">Photo saved without enhancements (device was low on memory).</string>
     <string name="save_failed">Failed to save photo.</string>
     <string name="folder_setup_title">One time setup</string>
     <string name="folder_setup_message">Cam0 needs a folder to save and load your photos from. Pick or create one on the next screen, a subfolder inside Pictures would work well, something like Pictures/Cam0.</string>
@@ -13,4 +14,16 @@
     <string name="folder_required">A save folder is needed before Cam0 can save photos.</string>
     <string name="gallery_empty">No photos yet.</string>
     <string name="photo_load_failed">Couldn\'t load that photo.</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_config_label">Configuration options for the camera</string>
+    <string name="settings_save">Save</string>
+    <string name="settings_saved">Settings saved.</string>
+    <string name="settings_reset">Reset to shipped defaults</string>
+    <string name="settings_reset_confirm_title">Reset to shipped defaults?</string>
+    <string name="settings_reset_confirm_message">This clears every setting back to what Cam0 shipped with. This can\'t be undone.</string>
+    <string name="settings_reset_confirm_button">Reset</string>
+    <string name="settings_reset_done">Settings reset to shipped defaults.</string>
+    <string name="cancel_button">Cancel</string>
+    <string name="processing_indicator_single">Processing image\u2026</string>
+    <string name="processing_indicator_multiple">Processing images (%1$d)\u2026</string>
 </resources>

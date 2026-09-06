@@ -3,8 +3,8 @@
 //
 // Platform independent interface to the GuiLite rendered camera
 // shutter button, gallery button opens the in app photo viewer,
-// a zoom ratio readout, and a brief focus reticle wherever
-// the user taps to focus.
+// settings button opens the in app settings screen, a zoom ratio
+// readout, and a brief focus reticle wherever the user taps to focus.
 // Any platform "glue" (Android JNI, desktop test harness, etc.) only needs
 // to call these functions.
 
@@ -30,6 +30,7 @@ void* get_camera_overlay_fb(int* out_width, int* out_height);
 typedef void (*button_pressed_callback)(void);
 void set_shutter_pressed_callback(button_pressed_callback cb);
 void set_gallery_pressed_callback(button_pressed_callback cb);
+void set_settings_pressed_callback(button_pressed_callback cb);
 
 // Optional: platform layer can call this to visually disable the
 // shutter (e.g. while a capture is being saved) so double taps don't

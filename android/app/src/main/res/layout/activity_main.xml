@@ -17,4 +17,48 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!--
+        Plain Android views rather than something GuiLite draws this
+        is purely informatial, so it doesn't need to go through the
+        native overlay's hit testing/redraw machinery just to show a
+        status string. Sits top left, mirroring the settings button's new top right spot.
+    -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="12dp"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/processing_indicator"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="#66000000"
+            android:text="@string/processing_indicator_single"
+            android:textColor="@android:color/white"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <!--
+            Deliberately tiny (2dp) purely a "is this actually moving
+            or is it hung?" reassurance signal, it is really reassuring i find.
+        -->
+        <ProgressBar
+            android:id="@+id/processing_progress"
+            style="@android:style/Widget.ProgressBar.Horizontal"
+            android:layout_width="match_parent"
+            android:layout_height="2dp"
+            android:indeterminate="false"
+            android:max="100"
+            android:progress="0"
+            android:progressTint="@android:color/white"
+            android:visibility="gone" />
+
+    </LinearLayout>
+
 </FrameLayout>

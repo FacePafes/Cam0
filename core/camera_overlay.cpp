@@ -52,6 +52,13 @@ int g_gallery_size = 0;
 bool g_gallery_pressed = false;
 button_pressed_callback g_gallery_callback = nullptr;
 
+// Settings button ("...")
+int g_settings_left = 0;
+int g_settings_top = 0;
+int g_settings_size = 0;
+bool g_settings_pressed = false;
+button_pressed_callback g_settings_callback = nullptr;
+
 // Zoom readout
 int g_zoom_badge_cx = 0;
 int g_zoom_badge_top = 0;
@@ -69,7 +76,7 @@ const int FOCUS_RETICLE_DURATION_MS = 650;
 // Tracks which button a touch gesture started on, so a finger
 // that goes down on one button and drags onto/off the other doesn't
 // misfire either one.
-enum class ActiveControl { NONE, SHUTTER, GALLERY };
+enum class ActiveControl { NONE, SHUTTER, GALLERY, SETTINGS };
 ActiveControl g_active_control = ActiveControl::NONE;
 
 bool point_in_circle(int x, int y, int cx, int cy, int r) {
@@ -161,6 +168,26 @@ void redraw_gallery() {
     g_surface->fill_rect(front_left, front_top, front_left + front_size, front_top + front_size,
                           COLOR_TRANSPARENT, Z_ORDER_LEVEL_0);
     draw_rect_outline(front_left, front_top, front_left + front_size, front_top + front_size, thickness, icon_color);
+}
+
+void redraw_settings() {
+    const int pad = 2;
+    g_surface->fill_rect(g_settings_left - pad, g_settings_top - pad,
+                          g_settings_left + g_settings_size + pad, g_settings_top + g_settings_size + pad,
+                          COLOR_TRANSPARENT, Z_ORDER_LEVEL_0);
+
+    const unsigned int alpha = g_settings_pressed ? 255 : 210;
+    const unsigned int dot_color = PIXEL_ARGB(255, 255, 255, alpha);
+
+    // Three dots, evenly spaced on a horizontal line through the
+    // button's center reads as an overflow/"more" menu at any size.
+    const int cy = g_settings_top + g_settings_size / 2;
+    const int dot_r = g_settings_size / 10 > 2 ? g_settings_size / 10 : 2;
+    const int spacing = g_settings_size / 3;
+    const int cx = g_settings_left + g_settings_size / 2;
+    fill_circle(cx - spacing, cy, dot_r, dot_color);
+    fill_circle(cx, cy, dot_r, dot_color);
+    fill_circle(cx + spacing, cy, dot_r, dot_color);
 }
 
 // Zoom readout
@@ -288,6 +315,51 @@ int focus_reticle_radius() {
     return g_width / 10;
 }
 
+bool rects_overlap(int l1, int t1, int r1, int b1, int l2, int t2, int r2, int b2) {
+    return l1 <= r2 && r1 >= l2 && t1 <= b2 && b1 >= t2;
+}
+
+// clear_focus_reticle_area() blindly punches a transparent square out of
+// the buffer at the reticle's location. If that square overlaps the
+// shutter or gallery button, it takes a bite out of them too since
+// clearing doesn't know what else was drawn there. Redraw whichever
+// button(s) the just cleared square overlapped so they heal immediately
+// instead of staying visibly broken until next pressed.
+void redraw_buttons_overlapping_focus_area(int r) {
+    const int pad = 4;
+    const int left = g_focus_x - r - pad;
+    const int top = g_focus_y - r - pad;
+    const int right = g_focus_x + r + pad;
+    const int bottom = g_focus_y + r + pad;
+
+    const int shutter_pad = 2;
+    if (rects_overlap(left, top, right, bottom,
+                       g_shutter_cx - g_shutter_radius - shutter_pad,
+                       g_shutter_cy - g_shutter_radius - shutter_pad,
+                       g_shutter_cx + g_shutter_radius + shutter_pad,
+                       g_shutter_cy + g_shutter_radius + shutter_pad)) {
+        redraw_shutter();
+    }
+
+    const int gallery_pad = 2;
+    if (rects_overlap(left, top, right, bottom,
+                       g_gallery_left - gallery_pad,
+                       g_gallery_top - gallery_pad,
+                       g_gallery_left + g_gallery_size + gallery_pad,
+                       g_gallery_top + g_gallery_size + gallery_pad)) {
+        redraw_gallery();
+    }
+
+    const int settings_pad = 2;
+    if (rects_overlap(left, top, right, bottom,
+                       g_settings_left - settings_pad,
+                       g_settings_top - settings_pad,
+                       g_settings_left + g_settings_size + settings_pad,
+                       g_settings_top + g_settings_size + settings_pad)) {
+        redraw_settings();
+    }
+}
+
 void draw_focus_reticle() {
     const unsigned int color = PIXEL_ARGB(255, 214, 64, 255);
     fill_ring(g_focus_x, g_focus_y, focus_reticle_radius(), 3, color);
@@ -323,10 +395,18 @@ extern "C" void start_camera_overlay(int width, int height) {
     g_shutter_cy = height - g_shutter_radius - (height / 20);
 
     // Gallery button: bottom left, around half the shutter's diameter,
-    // vertically centered against the shutter.
+    // vertically centered against the shutter. Bottom right is
+    // deliberately left free room for a future control there which would make more sense
     g_gallery_size = g_shutter_radius; // ~ half the shutter's diameter
     g_gallery_left = width / 12;
     g_gallery_top = g_shutter_cy - (g_gallery_size / 2);
+
+    // Settings button: top right corner, out of the main shutter/
+    // gallery row entirely. Smaller than the gallery button since it's
+    // a secondary/infrequent action, not a primary shooting control.
+    g_settings_size = height / 18;
+    g_settings_left = width - g_settings_size - (width / 20);
+    g_settings_top = height / 30;
 
     // Zoom readout: top center. Sized small again i think it looks better that way
     g_zoom_badge_h = height / 40;
@@ -336,6 +416,7 @@ extern "C" void start_camera_overlay(int width, int height) {
 
     redraw_shutter();
     redraw_gallery();
+    redraw_settings();
     redraw_zoom_badge();
 }
 
@@ -346,7 +427,8 @@ extern "C" int touch_camera_overlay(int x, int y, int is_down) {
     const bool down = is_down != 0;
     const bool inside_shutter = g_shutter_enabled && point_in_circle(x, y, g_shutter_cx, g_shutter_cy, g_shutter_radius);
     const bool inside_gallery = point_in_rect(x, y, g_gallery_left, g_gallery_top, g_gallery_size);
-    const int inside_any = (inside_shutter || inside_gallery) ? 1 : 0;
+    const bool inside_settings = point_in_rect(x, y, g_settings_left, g_settings_top, g_settings_size);
+    const int inside_any = (inside_shutter || inside_gallery || inside_settings) ? 1 : 0;
 
     if (down) {
         if (g_active_control != ActiveControl::NONE) {
@@ -360,6 +442,10 @@ extern "C" int touch_camera_overlay(int x, int y, int is_down) {
             g_active_control = ActiveControl::GALLERY;
             g_gallery_pressed = true;
             redraw_gallery();
+        } else if (inside_settings) {
+            g_active_control = ActiveControl::SETTINGS;
+            g_settings_pressed = true;
+            redraw_settings();
         }
         return inside_any;
     }
@@ -382,6 +468,15 @@ extern "C" int touch_camera_overlay(int x, int y, int is_down) {
             const bool inside = point_in_rect(x, y, g_gallery_left, g_gallery_top, g_gallery_size);
             if (inside && g_gallery_callback != nullptr) {
                 g_gallery_callback();
+            }
+            break;
+        }
+        case ActiveControl::SETTINGS: {
+            g_settings_pressed = false;
+            redraw_settings();
+            const bool inside = point_in_rect(x, y, g_settings_left, g_settings_top, g_settings_size);
+            if (inside && g_settings_callback != nullptr) {
+                g_settings_callback();
             }
             break;
         }
@@ -411,6 +506,10 @@ extern "C" void set_gallery_pressed_callback(button_pressed_callback cb) {
     g_gallery_callback = cb;
 }
 
+extern "C" void set_settings_pressed_callback(button_pressed_callback cb) {
+    g_settings_callback = cb;
+}
+
 extern "C" void set_shutter_enabled(int enabled) {
     const bool new_val = enabled != 0;
     if (new_val != g_shutter_enabled) {
@@ -438,6 +537,7 @@ extern "C" void show_focus_reticle(int x, int y) {
     }
     if (g_focus_visible) {
         clear_focus_reticle_area(focus_reticle_radius());
+        redraw_buttons_overlapping_focus_area(focus_reticle_radius());
     }
     g_focus_x = x;
     g_focus_y = y;
@@ -455,6 +555,7 @@ extern "C" void tick_camera_overlay() {
     ).count();
     if (elapsed_ms >= FOCUS_RETICLE_DURATION_MS) {
         clear_focus_reticle_area(focus_reticle_radius());
+        redraw_buttons_overlapping_focus_area(focus_reticle_radius());
         g_focus_visible = false;
     }
 }
