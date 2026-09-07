@@ -41,8 +41,7 @@ should decide how they use the app." A faceless dev like myself does not know yo
 Controls brightness, brightness bias, saturation, white balance (r/g/b),
 tone curve strength, and sharpening amount/radius. Live preview shows a
 cheap approximation of what your settings will do (hardware layer colour
-filter), actual captured photos get the real pipeline (s-curve tone map
-+ unsharp mask) baked in properly.
+filter), actual captured photos get the real pipeline (s-curve tone map + unsharp mask) baked in properly.
 
 There's a "reset to shipped defaults" button for resetting to "decent enough"
 options. Config parsing just silently ignores anything it
