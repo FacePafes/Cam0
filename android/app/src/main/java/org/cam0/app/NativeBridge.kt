@@ -25,19 +25,62 @@ object NativeBridge {
 
     /**
      * Coordinates must already be in the overlay's logical resolution.
-     * Returns true if (x, y) currently lands on a control (shutter or
-     * gallery button) callers use this on down events to tell a
-     * button press apart from a tap elsewhere (e.g: tap to focus).
+     * true if (x, y) is on a control (shutter,
+     * gallery, settings or flash), used on down events
+     * to tell a button tap from a tap elsewhere (eg tap to focus)
      */
     @JvmStatic
     external fun touch(x: Int, y: Int, isDown: Boolean): Boolean
 
+    /** cancels a press without firing the button */
+    @JvmStatic
+    external fun cancelTouch()
+
     @JvmStatic
     external fun updateBitmap(bitmap: Bitmap): Boolean
+
+    /** force one redraw on next render pass (new/resized surface) */
+    @JvmStatic
+    external fun invalidateOverlay()
+
+    /**
+     * pixel options for both native entry points, always nine floats:
+     *   0 sCurveStrength   s curve gamma strength (0 skip)
+     *   1 sharpenAmount    unsharp amount (0 skip)
+     *   2 sharpenRadius    unsharp box radius in pixels
+     *   3 shadows          s curve toe shaping, minus 1 to 1
+     *   4 highlights       s curve shoulder shaping, minus 1 to 1
+     *   5 vignette         radial darkening, 0 skip (native only)
+     *   6 clarity          wider unsharp pass, 0 skip (native only)
+     *   7 localToneMap     local luminance contrast, 0 skip (native only)
+     *   8 denoiseSoft      edge aware 3x3 denoise, 0 skip (native only)
+     * last four are ignored by the Kotlin fallback in PhotoEnhancer
+     *
+     * applies s curve + unsharp straight to [bitmap] pixels
+     * false without touching bitmap if native fails
+     */
+    @JvmStatic
+    external fun enhanceBitmapInPlace(bitmap: Bitmap, params: FloatArray): Boolean
+
+    /** full colour matrix + s curve + pixel passes, in place */
+    @JvmStatic
+    external fun enhanceBitmapFull(
+        bitmap: Bitmap,
+        colorMatrix: FloatArray,
+        params: FloatArray
+    ): Boolean
 
     /** Visually + functionally disables the shutter button (like while saving). */
     @JvmStatic
     external fun setShutterEnabled(enabled: Boolean)
+
+    /** show/hide bolt based on cameraInfo.hasFlashUnit() */
+    @JvmStatic
+    external fun setFlashAvailable(available: Boolean)
+
+    /** 0 off, 1 auto, 2 on (our profile mapping) */
+    @JvmStatic
+    external fun setFlashMode(mode: Int)
 
     /** Updates the top center zoom readout, 1.0f, 2.3f. */
     @JvmStatic
@@ -64,6 +107,8 @@ object NativeBridge {
 
     var settingsListener: (() -> Unit)? = null
 
+    var flashListener: (() -> Unit)? = null
+
     // Called via JNI (see jni_callback.cpp) D0 NOT RENAME WITHOUT
     // updating the C++ side.
     @Suppress("unused")
@@ -86,5 +131,13 @@ object NativeBridge {
     @JvmStatic
     fun onSettingsPressed() {
         settingsListener?.invoke()
+    }
+
+    // Called via JNI (see jni_callback.cpp) -- D0 N0T RENAME WITH0UT
+    // updating the C++ side.
+    @Suppress("unused")
+    @JvmStatic
+    fun onFlashPressed() {
+        flashListener?.invoke()
     }
 }

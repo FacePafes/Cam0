@@ -3,6 +3,7 @@ package org.cam0.app
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -17,8 +18,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -47,6 +50,16 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class MainActivity : ComponentActivity() {
 
+    private data class CameraBindConfig(
+        val signature: String,
+        val facing: Int,
+        val captureMode: Int,
+        val captureJpeg: Int,
+        val aspect: Int,
+        val exposureEv: Float,
+        val zoomStart: Float
+    )
+
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: CameraOverlayView
     private lateinit var processingIndicator: TextView
@@ -55,6 +68,15 @@ class MainActivity : ComponentActivity() {
     private lateinit var photoProcessingExecutor: ExecutorService
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
+    // true while a bind is running, so onCreate/onResume and
+    // the permission result dont all queue the same bind. a failed bind
+    // clears it so next resume can try again
+    private var cameraStartRequested = false
+    private var flashAvailable = false
+
+    // rebind only when a bind time setting really changed. colour
+    // and flash are cheap, handled elsewhere
+    private var cameraConfigSignature: String? = null
 
     // Counts photos that have been captured but not yet fully saved
     // Atomic since it's touched from both the UI thread and photoProcessingExecutor worker threads.
@@ -94,6 +116,7 @@ class MainActivity : ComponentActivity() {
                 recoverPendingCaptures(excludeId = id)
             } else {
                 Toast.makeText(this, R.string.folder_required, Toast.LENGTH_LONG).show()
+                val hadPendingCapture = pendingCaptureId != null
                 pendingCaptureBitmap?.recycle()
                 pendingCaptureBitmap = null
                 // Deliberately NOT removed from PendingCaptureStore, the
@@ -102,7 +125,9 @@ class MainActivity : ComponentActivity() {
                 // in memory bitmap above is thrown away.
                 pendingCaptureId = null
                 NativeBridge.setShutterEnabled(true)
-                endProcessingJob()
+                // no job to close if this was just the startup picker,
+                // dont end one that never began
+                if (hadPendingCapture) endProcessingJob()
             }
         }
 
@@ -129,11 +154,13 @@ class MainActivity : ComponentActivity() {
         // colour filter actually affect it a plain SurfaceView
         // composites outside the normal view hierarchy and ignores it.
         previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        ConfigStore.ensureInitialized(this)
         applyPreviewColourAdjustments()
 
         NativeBridge.shutterListener = { onShutterTapped() }
         NativeBridge.galleryListener = { openGallery() }
         NativeBridge.settingsListener = { openSettings() }
+        NativeBridge.flashListener = { onFlashTapped() }
         overlayView.onPinchZoom = { scaleFactor -> onPinchZoom(scaleFactor) }
         overlayView.onTapToFocus = { x, y -> onTapToFocus(x, y) }
 
@@ -188,15 +215,89 @@ class MainActivity : ComponentActivity() {
     /** Reapplied on every resume so a change made in Settings shows up the moment you return here. */
     override fun onResume() {
         super.onResume()
+        ConfigStore.ensureInitialized(this)
+        val signature = currentCameraConfigSignature()
+        val permissionGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (camera != null && cameraConfigSignature != signature) {
+            startCamera()
+        } else if (camera == null && !cameraStartRequested && permissionGranted) {
+            startCamera() // try again after a bind failure
+        }
         applyPreviewColourAdjustments()
+        applyFlashModeFromConfig()
     }
 
     private fun applyPreviewColourAdjustments() {
+        // pipeline 0 skips the tone pipeline in preview and capture
+        // the cheap colour matrix still applies so preview stays useful
+        val sCurveStrength = if (ConfigStore.isPipelineEnabled(this)) {
+            ConfigStore.getSCurveStrength(this)
+        } else {
+            0f
+        }
         ColourAdjustments.applyToView(
             previewView,
             LinearAdjustments.from(this),
-            ConfigStore.getSCurveStrength(this)
+            sCurveStrength
         )
+    }
+
+    /** bind time settings only, colour and flash get reapplied cheap */
+    private fun snapshotCameraConfig(): CameraBindConfig {
+        val facing = ConfigStore.getCameraFacing(this)
+        val captureMode = ConfigStore.getCaptureMode(this)
+        val captureJpeg = ConfigStore.getCaptureJpeg(this)
+        val aspect = ConfigStore.getAspect(this)
+        val exposureEv = ConfigStore.getExposureEv(this)
+        val zoomStart = ConfigStore.getZoomStart(this)
+        val signature = listOf(
+            ConfigStore.getActiveProfile(this),
+            facing,
+            captureMode,
+            captureJpeg,
+            aspect,
+            exposureEv,
+            zoomStart
+        ).joinToString("|")
+        return CameraBindConfig(signature, facing, captureMode, captureJpeg, aspect, exposureEv, zoomStart)
+    }
+
+    private fun currentCameraConfigSignature(): String = snapshotCameraConfig().signature
+
+    // our profile numbers are not CameraX constants
+    private fun toCameraFlashMode(configMode: Int): Int = when (configMode) {
+        1 -> ImageCapture.FLASH_MODE_AUTO
+        2 -> ImageCapture.FLASH_MODE_ON
+        else -> ImageCapture.FLASH_MODE_OFF
+    }
+
+    private fun applyFlashModeFromConfig() {
+        val mode = ConfigStore.getFlashMode(this)
+        NativeBridge.setFlashMode(mode)
+        // no flash unit means off locally, saved config stays alone
+        val cameraMode = if (flashAvailable) toCameraFlashMode(mode) else ImageCapture.FLASH_MODE_OFF
+        imageCapture?.setFlashMode(cameraMode)
+    }
+
+    private fun onFlashTapped() {
+        if (!flashAvailable) return
+        // no profile left means 0 is fallback and cant hold
+        // image values, so make one on this tap
+        // otherwise the bolt just sits there doing nothing
+        if (ConfigStore.getActiveProfile(this) == ConfigStore.SETTINGS_CONFIG_ID) {
+            ConfigStore.setActiveProfile(this, ConfigStore.createConfig(this))
+        }
+        val next = (ConfigStore.getFlashMode(this) + 1) % 3
+        if (!ConfigStore.setActiveProfileValue(this, FLASH_MODE_KEY, next.toString())) return
+        // making a profile just to hold the bolt only changes the id, its
+        // bind time values are the same defaults, so dont rebind on the
+        // next resume and reset the users zoom for nothing
+        cameraConfigSignature = currentCameraConfigSignature()
+        imageCapture?.setFlashMode(toCameraFlashMode(next))
+        NativeBridge.setFlashMode(next)
     }
 
     /** Call once per capture, right when it's handed off for processing. */
@@ -247,35 +348,122 @@ class MainActivity : ComponentActivity() {
         }
 
     private fun startCamera() {
+        if (cameraStartRequested) return
+        cameraStartRequested = true
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
-            val provider = providerFuture.get()
-
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-            val capture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                .build()
-
+            // freeze the bind values now. if settings move while the
+            // provider is opening, the retry below picks them up
+            val bindConfig = snapshotCameraConfig()
             try {
+                val provider = providerFuture.get()
+
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+
+                // front is opt in, no front camera just stays on back
+                val frontRequested = bindConfig.facing == 1
+                val frontAvailable = frontRequested &&
+                    runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false)
+                val selector = if (frontAvailable) CameraSelector.DEFAULT_FRONT_CAMERA
+                    else CameraSelector.DEFAULT_BACK_CAMERA
+
+                val captureBuilder = ImageCapture.Builder()
+                    .setCaptureMode(resolveCaptureMode(provider, selector, bindConfig.captureMode))
+                    .setJpegQuality(bindConfig.captureJpeg)
+                    .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+                // CameraX 1.3.4 has 4:3 and 16:9 here, 1:1 is done
+                // as a centre crop later instead
+                when (bindConfig.aspect) {
+                    1 -> captureBuilder.setTargetAspectRatio(AspectRatio.RATIO_4_3)
+                    2 -> captureBuilder.setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                }
+                val capture = captureBuilder.build()
+
                 provider.unbindAll()
-                camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
+                camera = provider.bindToLifecycle(this, selector, preview, capture)
                 imageCapture = capture
+
+                // check again after bind, bolt stays hidden until then
+                val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
+                flashAvailable = hasFlash
+                NativeBridge.setFlashAvailable(hasFlash)
+                applyFlashModeFromConfig()
+                applyExposure(bindConfig.exposureEv)
 
                 // Reflects the ACTUAL applied zoom (CameraX can clamp/
                 // settle it slightly differently from what onPinchZoom
                 // requested), and also fires once immediately with the
-                // starting 1.0x state this is the only place the zoom
-                // readout gets updated from.
+                // starting state, zoom_start only applies on that first
+                // callback, later pinches stay in control
+                val zoomStart = bindConfig.zoomStart
+                var zoomStartApplied = false
                 camera?.cameraInfo?.zoomState?.observe(this) { state ->
+                    if (!zoomStartApplied) {
+                        zoomStartApplied = true
+                        val target = zoomStart.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                        camera?.cameraControl?.setZoomRatio(target)
+                    }
                     NativeBridge.setZoomRatio(state.zoomRatio)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Camera bind failed", e)
                 Toast.makeText(this, R.string.camera_start_failed, Toast.LENGTH_LONG).show()
+                camera = null
+                imageCapture = null
+                flashAvailable = false
+                cameraConfigSignature = null
+                NativeBridge.setFlashAvailable(false)
+            } finally {
+                // failed bind gets retried on next resume. success
+                // just leaves camera != null so onResume does nothing
+                cameraStartRequested = false
+                if (camera != null) {
+                    // stamp what was really bound, not whatever settings
+                    // happen to say now, then retry if they moved
+                    cameraConfigSignature = bindConfig.signature
+                    if (currentCameraConfigSignature() != bindConfig.signature) {
+                        startCamera()
+                    }
+                } else {
+                    cameraConfigSignature = null
+                }
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    /** 0 latency (shipped), 1 quality, 2 zsl if the camera supports it */
+    @OptIn(ExperimentalZeroShutterLag::class)
+    private fun resolveCaptureMode(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        mode: Int
+    ): Int =
+        when (mode) {
+            1 -> ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+            2 -> {
+                val available = runCatching { provider.hasCamera(selector) }.getOrDefault(false)
+                val zslSupported = available && provider.getAvailableCameraInfos().any { info ->
+                    info.cameraSelector.lensFacing == selector.lensFacing && info.isZslSupported
+                }
+                if (zslSupported) ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+                else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+            }
+            else -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+        }
+
+    /** ev is rounded to the camera step and clamped to its range */
+    private fun applyExposure(ev: Float) {
+        val cam = camera ?: return
+        val state = cam.cameraInfo.exposureState
+        if (!state.isExposureCompensationSupported) return
+        val step = state.exposureCompensationStep.toFloat()
+        if (step <= 0f) return
+        val range = state.exposureCompensationRange
+        val index = Math.round(ev / step)
+            .coerceIn(range.lower, range.upper)
+        cam.cameraControl.setExposureCompensationIndex(index)
     }
 
     /** [scaleFactor] is a multiplier from ScaleGestureDetector, eg: 1.02 or 0.97 per update. */
@@ -291,8 +479,17 @@ class MainActivity : ComponentActivity() {
     private fun onTapToFocus(x: Float, y: Float) {
         val cam = camera ?: return
         val point = previewView.meteringPointFactory.createPoint(x, y)
-        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+        // 1 af, 2 ae, 4 awb. 3 (af|ae) is what shipped;
+        // empty or junk mask still gets af so a tap always does something
+        var flags = 0
+        val configured = ConfigStore.getFocusFlags(this)
+        if (configured and 1 != 0) flags = flags or FocusMeteringAction.FLAG_AF
+        if (configured and 2 != 0) flags = flags or FocusMeteringAction.FLAG_AE
+        if (configured and 4 != 0) flags = flags or FocusMeteringAction.FLAG_AWB
+        if (flags == 0) flags = FocusMeteringAction.FLAG_AF
+
+        val action = FocusMeteringAction.Builder(point, flags)
+            .setAutoCancelDuration(ConfigStore.getFocusCancelSeconds(this).toLong(), TimeUnit.SECONDS)
             .build()
         cam.cameraControl.startFocusAndMetering(action)
     }
@@ -312,8 +509,15 @@ class MainActivity : ComponentActivity() {
                 // else happens this is what actually protects the shot
                 // if the app process gets killed a moment from now, in
                 // place of a background execution permission Cam0
-                // deliberately doesn't want.
-                val pendingId = PendingCaptureStore.stage(this@MainActivity, jpegBytes, rotationDegrees)
+                // deliberately doesn't want. the look is staged with it
+                // so later edits dont reach this shot
+                val settings = CaptureSettings.snapshot(this@MainActivity)
+                val pendingId = PendingCaptureStore.stage(
+                    this@MainActivity,
+                    jpegBytes,
+                    rotationDegrees,
+                    settings.serialize()
+                )
 
                 // The exposure is already frozen
                 // at this point, movement from here on can't
@@ -350,6 +554,83 @@ class MainActivity : ComponentActivity() {
     /** Deterministic, unrecoverable decode failure vs. an OutOfMemoryError obviously need different handling, this tells them apart. */
     private class CaptureDecodeException : Exception()
 
+    /** the look frozen at shutter time so a later settings edit cant change a shot */
+    private data class CaptureSettings(
+        val pipelineEnabled: Boolean,
+        val squareCrop: Boolean,
+        val adjustments: LinearAdjustments,
+        val params: FloatArray
+    ) {
+        companion object {
+            private const val FIELD_COUNT = 22
+
+            fun snapshot(context: Context): CaptureSettings = CaptureSettings(
+                pipelineEnabled = ConfigStore.isPipelineEnabled(context),
+                squareCrop = ConfigStore.getAspect(context) == 3,
+                adjustments = LinearAdjustments.from(context),
+                params = floatArrayOf(
+                    ConfigStore.getSCurveStrength(context),
+                    ConfigStore.getSharpenAmount(context),
+                    ConfigStore.getSharpenRadius(context).toFloat(),
+                    ConfigStore.getShadows(context),
+                    ConfigStore.getHighlights(context),
+                    ConfigStore.getVignette(context),
+                    ConfigStore.getClarity(context),
+                    ConfigStore.getLocalToneMap(context),
+                    ConfigStore.getDenoiseSoft(context)
+                )
+            )
+
+            fun parse(text: String?): CaptureSettings? {
+                val lines = text?.lines() ?: return null
+                if (lines.size != FIELD_COUNT) return null
+                val values = FloatArray(FIELD_COUNT)
+                for (i in lines.indices) {
+                    val value = lines[i].trim().toFloatOrNull() ?: return null
+                    if (!value.isFinite()) return null
+                    values[i] = value
+                }
+                return CaptureSettings(
+                    pipelineEnabled = values[0] != 0f,
+                    squareCrop = values[1] != 0f,
+                    adjustments = LinearAdjustments(
+                        brightness = values[2],
+                        brightnessBias = values[3],
+                        saturation = values[4],
+                        whiteBalanceRed = values[5],
+                        whiteBalanceGreen = values[6],
+                        whiteBalanceBlue = values[7],
+                        contrast = values[8],
+                        hueDegrees = values[9],
+                        tintRed = values[10],
+                        tintGreen = values[11],
+                        tintBlue = values[12]
+                    ),
+                    params = values.copyOfRange(13, FIELD_COUNT)
+                )
+            }
+        }
+
+        fun serialize(): String {
+            val values = mutableListOf<Float>()
+            values.add(if (pipelineEnabled) 1f else 0f)
+            values.add(if (squareCrop) 1f else 0f)
+            values.add(adjustments.brightness)
+            values.add(adjustments.brightnessBias)
+            values.add(adjustments.saturation)
+            values.add(adjustments.whiteBalanceRed)
+            values.add(adjustments.whiteBalanceGreen)
+            values.add(adjustments.whiteBalanceBlue)
+            values.add(adjustments.contrast)
+            values.add(adjustments.hueDegrees)
+            values.add(adjustments.tintRed)
+            values.add(adjustments.tintGreen)
+            values.add(adjustments.tintBlue)
+            params.forEach { values.add(it) }
+            return values.joinToString("\n") { it.toString() }
+        }
+    }
+
     /**
      * Everything slow JPEG decode, rotation, brightness/saturation,
      * tone curve, sharpening, then handing off to be saved. Runs on
@@ -378,10 +659,18 @@ class MainActivity : ComponentActivity() {
             return
         }
         val rotationDegrees = PendingCaptureStore.readRotationDegrees(this, pendingId)
+        // staged at shutter time, old staged shots with no file use live
+        // values so they still finish instead of being stranded
+        val settings = CaptureSettings.parse(PendingCaptureStore.readSettings(this, pendingId))
+            ?: CaptureSettings.snapshot(this)
         reportProgress(5)
 
         val finalBitmap = try {
-            buildProcessedBitmap(jpegBytes, rotationDegrees, applyEnhancement = true)
+            buildProcessedBitmap(
+                jpegBytes,
+                rotationDegrees,
+                settings
+            )
         } catch (oom: OutOfMemoryError) {
             Log.w(TAG, "Out of memory applying tone curve/sharpening, retrying without them", oom)
             // No explicit System.gc() here on purpose forcing a full
@@ -390,7 +679,11 @@ class MainActivity : ComponentActivity() {
             // stall that reads as the app freezing. Let the VM reclaim
             // in its own time the retry below needs less memory.
             try {
-                buildProcessedBitmap(jpegBytes, rotationDegrees, applyEnhancement = false)
+                buildProcessedBitmap(
+                    jpegBytes,
+                    rotationDegrees,
+                    settings.copy(pipelineEnabled = false)
+                )
             } catch (oom2: OutOfMemoryError) {
                 Log.w(TAG, "Still out of memory, saving the original capture unprocessed", oom2)
                 null
@@ -429,12 +722,18 @@ class MainActivity : ComponentActivity() {
      * buffer heavy steps that follow, so repeating it is a small price
      * for not having to reason about cross attempt bitmap lifetimes.
      */
-    private fun buildProcessedBitmap(jpegBytes: ByteArray, rotationDegrees: Int, applyEnhancement: Boolean): Bitmap {
+    private fun buildProcessedBitmap(
+        jpegBytes: ByteArray,
+        rotationDegrees: Int,
+        settings: CaptureSettings
+    ): Bitmap {
         var decoded: Bitmap? = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
             ?: throw CaptureDecodeException()
         reportProgress(20)
         var rotated: Bitmap? = null
         var colourAdjusted: Bitmap? = null
+        val adjustments = settings.adjustments
+        val params = settings.params
         try {
             rotated = if (rotationDegrees != 0) {
                 val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
@@ -449,28 +748,48 @@ class MainActivity : ComponentActivity() {
                 decoded = null
                 d
             }
+            if (settings.squareCrop) {
+                val cropped = centerSquare(rotated!!)
+                if (cropped !== rotated) {
+                    rotated!!.recycle()
+                    rotated = cropped
+                }
+            }
             reportProgress(35)
+
+            // fused native path folds colour matrix, tone curve and
+            // sharpening into in place passes on the rotated bitmap so
+            // no extra full size colour bitmap gets allocated
+            val fused = settings.pipelineEnabled && NativeBridge.enhanceBitmapFull(
+                rotated!!,
+                ColourAdjustments.captureMatrix(adjustments),
+                params
+            )
+            if (fused) {
+                val result = rotated!!
+                rotated = null
+                reportProgress(55)
+                reportProgress(85)
+                return result
+            }
 
             // Brightness/saturation/white balance baked in first, then the
             // real tone curve and sharpening pipeline on top same order the live preview approximates.
-            colourAdjusted = ColourAdjustments.applyToBitmap(rotated!!, LinearAdjustments.from(this))
+            colourAdjusted = ColourAdjustments.applyToBitmap(rotated!!, adjustments)
             rotated!!.recycle()
             rotated = null
             reportProgress(55)
 
-            if (!applyEnhancement) {
+            if (!settings.pipelineEnabled) {
                 val result = colourAdjusted!!
                 colourAdjusted = null
+                reportProgress(85)
                 return result
             }
 
-            val enhanced = PhotoEnhancer.enhance(
-                colourAdjusted!!,
-                ConfigStore.getSCurveStrength(this),
-                ConfigStore.getSharpenAmount(this),
-                ConfigStore.getSharpenRadius(this)
-            )
-            colourAdjusted!!.recycle()
+            val enhanced = PhotoEnhancer.enhance(colourAdjusted!!, params)
+            // PhotoEnhancer may have edited colourAdjusted in place
+            if (enhanced !== colourAdjusted) colourAdjusted!!.recycle()
             colourAdjusted = null
             reportProgress(85)
             return enhanced
@@ -484,6 +803,19 @@ class MainActivity : ComponentActivity() {
             rotated?.takeIf { !it.isRecycled }?.recycle()
             colourAdjusted?.takeIf { !it.isRecycled }?.recycle()
         }
+    }
+
+    /** centre crop for aspect 3, CameraX 1.3.4 has no 1:1 capture */
+    private fun centerSquare(source: Bitmap): Bitmap {
+        val size = minOf(source.width, source.height)
+        if (size == source.width && size == source.height) return source
+        return Bitmap.createBitmap(
+            source,
+            (source.width - size) / 2,
+            (source.height - size) / 2,
+            size,
+            size
+        )
     }
 
     /**
@@ -565,12 +897,12 @@ class MainActivity : ComponentActivity() {
             if (uri != null) {
                 out = contentResolver.openOutputStream(uri)
                 if (out != null) {
-                    // JPEG at 92, encoding is dramatically faster than
+                    // jpeg 92 by default is way faster than
                     // PNG's lossless compression for photographic
                     // content, and 92 is high enough that the loss vs.
                     // 100 is not visually meaningful while still encoding
                     // noticeably faster than 100.
-                    success = bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    success = bitmap.compress(Bitmap.CompressFormat.JPEG, ConfigStore.getSaveJpeg(this), out)
                 }
             }
         } catch (e: Exception) {
@@ -619,5 +951,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "Cam0"
+        private const val FLASH_MODE_KEY = "flash_mode"
     }
 }

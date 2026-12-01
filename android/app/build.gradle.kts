@@ -18,8 +18,8 @@ android {
         // of raw Camera2.
         minSdk = 21
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0-mvp"
+        versionCode = 3
+        versionName = "0.2.0"
 
         externalNativeBuild {
             cmake {
@@ -35,6 +35,21 @@ android {
         }
     }
 
+    signingConfigs {
+        // signing secrets stay in env so nothing private lands in git
+        // CAM0_RELEASE_STORE_FILE, CAM0_RELEASE_STORE_PASSWORD,
+        // CAM0_RELEASE_KEY_ALIAS and CAM0_RELEASE_KEY_PASSWORD
+        create("release") {
+            val storeFilePath = System.getenv("CAM0_RELEASE_STORE_FILE")
+            if (!storeFilePath.isNullOrBlank()) {
+                storeFile = file(storeFilePath)
+                storePassword = System.getenv("CAM0_RELEASE_STORE_PASSWORD")
+                keyAlias = System.getenv("CAM0_RELEASE_KEY_ALIAS") ?: "cam0"
+                keyPassword = System.getenv("CAM0_RELEASE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -42,6 +57,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (!System.getenv("CAM0_RELEASE_STORE_FILE").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

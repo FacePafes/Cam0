@@ -48,7 +48,9 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
         // upscaled to fill whatever the physical screen size is.
         private const val OVERLAY_WIDTH = 480
         private const val OVERLAY_HEIGHT = 960
-        private const val FRAME_INTERVAL_MS = 16L // ~60fps ceiling
+        private const val FRAME_INTERVAL_MS = 16L // ~60fps while dirty
+        private const val IDLE_INTERVAL_MS = 100L // ~10Hz check when static
+        private const val IDLE_FORCE_AFTER_TICKS = 10 // ~1Hz safety redraw
         private const val TAP_MAX_DURATION_MS = 300L
     }
 
@@ -75,12 +77,15 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
     private var downRawY = 0f
     private var downTimeMs = 0L
 
+    // once a pinch takes over, the last finger lifting is not a tap
+    private var pinchCancelled = false
+
     private val scaleGestureDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 if (buttonGestureActive) {
-                    NativeBridge.touch(lastLogicX, lastLogicY, false)
+                    NativeBridge.cancelTouch()
                     buttonGestureActive = false
                 }
                 return true
@@ -114,11 +119,22 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
         if (width > 0 && height > 0) {
             matrix.reset()
             matrix.postScale(width.toFloat() / OVERLAY_WIDTH, height.toFloat() / OVERLAY_HEIGHT)
+            NativeBridge.invalidateOverlay()
         }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        renderThread?.stopRunning()
+        // a press can still be held when the surface goes away, cancel
+        // it here so the next tap starts a fresh native gesture
+        NativeBridge.cancelTouch()
+        renderThread?.let {
+            it.stopRunning()
+            // sleeps are max 100 ms so just wait for the thread to really
+            // stop before recycling the bitmap it reads
+            while (it.isAlive) {
+                it.join()
+            }
+        }
         renderThread = null
         bitmap?.recycle()
         bitmap = null
@@ -134,8 +150,9 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
         // Once a pinch is recognized (2+ pointers), don't also treat any
         // of those pointers as a button tap or a focus tap.
         if (event.pointerCount > 1 || scaleGestureDetector.isInProgress) {
+            pinchCancelled = true
             if (buttonGestureActive) {
-                NativeBridge.touch(lastLogicX, lastLogicY, false)
+                NativeBridge.cancelTouch()
                 buttonGestureActive = false
             }
             return true
@@ -149,22 +166,27 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 buttonGestureActive = true
+                pinchCancelled = false
                 downOnButton = NativeBridge.touch(logicX, logicY, true)
                 downRawX = event.x
                 downRawY = event.y
                 downTimeMs = System.currentTimeMillis()
             }
             MotionEvent.ACTION_MOVE -> {
-                if (buttonGestureActive) {
+                // only the finger that started on a control drives it
+                // a focus tap dragged over the shutter must not take a photo
+                if (buttonGestureActive && downOnButton) {
                     NativeBridge.touch(logicX, logicY, true)
                 }
             }
             MotionEvent.ACTION_UP -> {
-                if (buttonGestureActive) {
+                if (buttonGestureActive && downOnButton) {
                     NativeBridge.touch(logicX, logicY, false)
-                    buttonGestureActive = false
                 }
-                if (!downOnButton) {
+                buttonGestureActive = false
+                // a pinch can end with one finger still down, dont let
+                // that finger's up land as a focus tap too
+                if (!downOnButton && !pinchCancelled) {
                     val moved = hypot((event.x - downRawX).toDouble(), (event.y - downRawY).toDouble())
                     val duration = System.currentTimeMillis() - downTimeMs
                     if (moved <= touchSlopPx && duration <= TAP_MAX_DURATION_MS) {
@@ -175,7 +197,7 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
             }
             MotionEvent.ACTION_CANCEL -> {
                 if (buttonGestureActive) {
-                    NativeBridge.touch(logicX, logicY, false)
+                    NativeBridge.cancelTouch()
                     buttonGestureActive = false
                 }
             }
@@ -191,11 +213,13 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
         }
 
         override fun run() {
+            var idleTicks = 0
             while (running) {
                 NativeBridge.tick() // drives time based effects, like the focus reticle fade
 
                 val bmp = bitmap
-                if (bmp != null && !bmp.isRecycled && NativeBridge.updateBitmap(bmp)) {
+                val dirty = bmp != null && !bmp.isRecycled && NativeBridge.updateBitmap(bmp)
+                if (dirty && bmp != null) {
                     val canvas: Canvas? = try {
                         targetHolder.lockCanvas()
                     } catch (e: Exception) {
@@ -212,10 +236,25 @@ class CameraOverlayView(context: Context, attrs: AttributeSet? = null) :
                         } finally {
                             targetHolder.unlockCanvasAndPost(canvas)
                         }
+                    } else {
+                        // surface not ready yet, retry next pass
+                        NativeBridge.invalidateOverlay()
+                    }
+                }
+
+                if (dirty) {
+                    idleTicks = 0
+                } else {
+                    // safety net if a native invalidate gets missed
+                    // force a full redraw about once a second
+                    idleTicks++
+                    if (idleTicks >= IDLE_FORCE_AFTER_TICKS) {
+                        NativeBridge.invalidateOverlay()
+                        idleTicks = 0
                     }
                 }
                 try {
-                    sleep(FRAME_INTERVAL_MS)
+                    sleep(if (dirty) FRAME_INTERVAL_MS else IDLE_INTERVAL_MS)
                 } catch (e: InterruptedException) {
                     // ignore, loop checks `running`
                 }

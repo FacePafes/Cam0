@@ -6,7 +6,7 @@
 //
 // Pinch to zoom and tap to focus are recognized on the Android side this file only draws
 // the resulting state (stuff like the zoom number), it doesn't
-// do any gesture recognition itself beyond the two buttons.
+// do any gesture stuff itself beyond shutter, gallery, settings and flash
 
 #define GUILITE_ON  // required once, before including GuiLite.h.
 #include "GuiLite.h"
@@ -18,6 +18,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <mutex>
 
 namespace {
 
@@ -59,6 +63,15 @@ int g_settings_size = 0;
 bool g_settings_pressed = false;
 button_pressed_callback g_settings_callback = nullptr;
 
+// flash bolt, left of settings
+int g_flash_left = 0;
+int g_flash_top = 0;
+int g_flash_size = 0;
+bool g_flash_available = false;
+bool g_flash_pressed = false;
+int g_flash_mode = 0; // 0 off, 1 auto, 2 on
+button_pressed_callback g_flash_callback = nullptr;
+
 // Zoom readout
 int g_zoom_badge_cx = 0;
 int g_zoom_badge_top = 0;
@@ -76,8 +89,20 @@ const int FOCUS_RETICLE_DURATION_MS = 650;
 // Tracks which button a touch gesture started on, so a finger
 // that goes down on one button and drags onto/off the other doesn't
 // misfire either one.
-enum class ActiveControl { NONE, SHUTTER, GALLERY, SETTINGS };
+enum class ActiveControl { NONE, SHUTTER, GALLERY, FLASH, SETTINGS };
 ActiveControl g_active_control = ActiveControl::NONE;
+
+// touches and setters come in on ui thread, tick/updateBitmap on
+// render thread. every entry point holds the lock, redraws inside
+// use the locked helper so they dont deadlock themselves
+std::mutex g_overlay_mutex;
+
+void invalidate_camera_overlay_locked() {
+    if (g_surface == nullptr) return;
+    // fill_rect bumps GuiLites write index. pixel (0,0) is already
+    // transparent so it draws nothing itself
+    g_surface->fill_rect(0, 0, 0, 0, COLOR_TRANSPARENT, Z_ORDER_LEVEL_0);
+}
 
 bool point_in_circle(int x, int y, int cx, int cy, int r) {
     const int dx = x - cx;
@@ -122,6 +147,30 @@ void draw_rect_outline(int left, int top, int right, int bottom, int thickness, 
     g_surface->fill_rect(right - thickness + 1, top, right, bottom, rgb, Z_ORDER_LEVEL_0);
 }
 
+// zig zag bolt as 12 scanlines, no font asset needed
+void draw_flash_bolt(int left, int top, int size, unsigned int color) {
+    static const int rows[12][2] = {
+        {7, 8}, {6, 8}, {5, 8}, {4, 7}, {3, 7}, {6, 10},
+        {5, 9}, {4, 7}, {3, 6}, {2, 5}, {1, 4}, {2, 3}
+    };
+    const int cell = size / 12;
+    if (cell < 1) return;
+    const int origin_x = left + (size - cell * 12) / 2;
+    const int origin_y = top + (size - cell * 12) / 2;
+    for (int row = 0; row < 12; row++) {
+        const int x0 = origin_x + rows[row][0] * cell;
+        const int x1 = origin_x + rows[row][1] * cell + cell - 1;
+        const int y0 = origin_y + row * cell;
+        g_surface->fill_rect(x0, y0, x1, y0 + cell - 1, color, Z_ORDER_LEVEL_0);
+    }
+}
+
+void draw_flash_slash(int cx, int cy, int r, unsigned int color) {
+    for (int i = -r; i <= r; i++) {
+        g_surface->fill_rect(cx + i - 1, cy + i, cx + i + 1, cy + i, color, Z_ORDER_LEVEL_0);
+    }
+}
+
 void redraw_shutter() {
     // Clear just the button's bounding box back to transparent, then
     // redraw, rather than the whole buffer way cheaper, and nothing else
@@ -143,6 +192,7 @@ void redraw_shutter() {
         fill_color = PIXEL_ARGB(255, 255, 255, 235);
     }
     fill_circle(g_shutter_cx, g_shutter_cy, g_shutter_radius - SHUTTER_RING_THICKNESS - 4, fill_color);
+    invalidate_camera_overlay_locked();
 }
 
 void redraw_gallery() {
@@ -168,6 +218,7 @@ void redraw_gallery() {
     g_surface->fill_rect(front_left, front_top, front_left + front_size, front_top + front_size,
                           COLOR_TRANSPARENT, Z_ORDER_LEVEL_0);
     draw_rect_outline(front_left, front_top, front_left + front_size, front_top + front_size, thickness, icon_color);
+    invalidate_camera_overlay_locked();
 }
 
 void redraw_settings() {
@@ -188,6 +239,39 @@ void redraw_settings() {
     fill_circle(cx - spacing, cy, dot_r, dot_color);
     fill_circle(cx, cy, dot_r, dot_color);
     fill_circle(cx + spacing, cy, dot_r, dot_color);
+    invalidate_camera_overlay_locked();
+}
+
+void redraw_flash() {
+    if (g_surface == nullptr) return;
+    const int pad = 2;
+    g_surface->fill_rect(g_flash_left - pad, g_flash_top - pad,
+                          g_flash_left + g_flash_size + pad, g_flash_top + g_flash_size + pad,
+                          COLOR_TRANSPARENT, Z_ORDER_LEVEL_0);
+    if (!g_flash_available) {
+        invalidate_camera_overlay_locked();
+        return;
+    }
+
+    const int cx = g_flash_left + g_flash_size / 2;
+    const int cy = g_flash_top + g_flash_size / 2;
+
+    // idle 210, pressed 255, off is dimmer on purpose
+    int alpha = g_flash_pressed ? 255 : 210;
+    if (g_flash_mode == 0) alpha = g_flash_pressed ? 145 : 95;
+    const unsigned int bolt_color = PIXEL_ARGB(255, 255, 255, alpha);
+
+    if (g_flash_mode == 2) {
+        const unsigned int ring_color = PIXEL_ARGB(255, 255, 255, g_flash_pressed ? 255 : 230);
+        fill_ring(cx, cy, g_flash_size / 2 - 2, 3, ring_color);
+    }
+    const int bolt_inset = (g_flash_mode == 2) ? 6 : 0;
+    draw_flash_bolt(g_flash_left + bolt_inset, g_flash_top + bolt_inset,
+                    g_flash_size - 2 * bolt_inset, bolt_color);
+    if (g_flash_mode == 0) {
+        draw_flash_slash(cx, cy, g_flash_size / 3, PIXEL_ARGB(255, 255, 255, 200));
+    }
+    invalidate_camera_overlay_locked();
 }
 
 // Zoom readout
@@ -249,6 +333,7 @@ void draw_x_mark(int cx, int cy, int half_size, int thickness, unsigned int colo
 }
 
 void redraw_zoom_badge() {
+    if (g_surface == nullptr) return;
     // Always clear the full reserved badge area first the digit
     // count can change between updates
     // ("9.9x" -> "1.0x"), so a bounding box clear sized to the
@@ -256,6 +341,7 @@ void redraw_zoom_badge() {
     g_surface->fill_rect(g_zoom_badge_cx - g_zoom_badge_max_w / 2, g_zoom_badge_top,
                           g_zoom_badge_cx + g_zoom_badge_max_w / 2, g_zoom_badge_top + g_zoom_badge_h,
                           COLOR_TRANSPARENT, Z_ORDER_LEVEL_0);
+    invalidate_camera_overlay_locked();
 
     // Hidden at the default 1.0x only show while actually zoomed in
     // or out, as its pretty stupid to show a zoom indicator when your not zoomed in...
@@ -350,6 +436,15 @@ void redraw_buttons_overlapping_focus_area(int r) {
         redraw_gallery();
     }
 
+    const int flash_pad = 2;
+    if (g_flash_available && rects_overlap(left, top, right, bottom,
+                                           g_flash_left - flash_pad,
+                                           g_flash_top - flash_pad,
+                                           g_flash_left + g_flash_size + flash_pad,
+                                           g_flash_top + g_flash_size + flash_pad)) {
+        redraw_flash();
+    }
+
     const int settings_pad = 2;
     if (rects_overlap(left, top, right, bottom,
                        g_settings_left - settings_pad,
@@ -358,6 +453,14 @@ void redraw_buttons_overlapping_focus_area(int r) {
                        g_settings_top + g_settings_size + settings_pad)) {
         redraw_settings();
     }
+
+    const int zoom_left = g_zoom_badge_cx - g_zoom_badge_max_w / 2;
+    const int zoom_right = g_zoom_badge_cx + g_zoom_badge_max_w / 2;
+    const int zoom_bottom = g_zoom_badge_top + g_zoom_badge_h;
+    if (rects_overlap(left, top, right, bottom,
+                      zoom_left, g_zoom_badge_top, zoom_right, zoom_bottom)) {
+        redraw_zoom_badge();
+    }
 }
 
 void draw_focus_reticle() {
@@ -365,18 +468,38 @@ void draw_focus_reticle() {
     fill_ring(g_focus_x, g_focus_y, focus_reticle_radius(), 3, color);
 }
 
+// controls clear their own rect first, which can take a bite
+// out of a live reticle, so call this after those redraws
+void restore_focus_if_visible() {
+    if (g_focus_visible) {
+        draw_focus_reticle();
+        invalidate_camera_overlay_locked();
+    }
+}
+
 } // namespace
 
 extern "C" void start_camera_overlay(int width, int height) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
     if (g_surface != nullptr) {
         return; // already started
+    }
+    if (width <= 0 || height <= 0 ||
+        static_cast<uint64_t>(width) * height > SIZE_MAX / 4u) {
+        return;
     }
     g_width = width;
     g_height = height;
 
     const int color_bytes = 4; // ARGB8888
-    g_phy_fb = malloc(static_cast<size_t>(width) * height * color_bytes);
-    memset(g_phy_fb, 0, static_cast<size_t>(width) * height * color_bytes);
+    const size_t fb_bytes = static_cast<size_t>(width) * height * color_bytes;
+    g_phy_fb = malloc(fb_bytes);
+    if (g_phy_fb == nullptr) {
+        g_width = 0;
+        g_height = 0;
+        return;
+    }
+    memset(g_phy_fb, 0, fb_bytes);
 
     static c_surface surface(width, height, color_bytes, Z_ORDER_LEVEL_0);
     static c_display display(g_phy_fb, width, height, &surface, nullptr);
@@ -408,27 +531,48 @@ extern "C" void start_camera_overlay(int width, int height) {
     g_settings_left = width - g_settings_size - (width / 20);
     g_settings_top = height / 30;
 
+    // bolt sits right left of settings, same size/top. gap
+    // is real because point_in_rect is inclusive on both ends
+    g_flash_size = g_settings_size;
+    const int flash_gap = g_settings_size / 3 > 4 ? g_settings_size / 3 : 5;
+    g_flash_left = g_settings_left - flash_gap - g_flash_size;
+    g_flash_top = g_settings_top;
+
     // Zoom readout: top center. Sized small again i think it looks better that way
     g_zoom_badge_h = height / 40;
     g_zoom_badge_top = height / 30;
     g_zoom_badge_cx = width / 2;
-    g_zoom_badge_max_w = width / 2; // generous so things like "12.3x" comfortably fit
+    g_zoom_badge_max_w = width / 4;
+    // clamp after bolt geometry so the clear rect cant eat it
+    int zoom_half = g_zoom_badge_max_w / 2;
+    const int available_half = g_flash_left - 4 - g_zoom_badge_cx;
+    if (zoom_half > available_half) {
+        zoom_half = available_half > 0 ? available_half : 0;
+    }
+    g_zoom_badge_max_w = zoom_half * 2;
+    if (g_zoom_badge_max_w < 4 * g_zoom_badge_h) {
+        g_zoom_badge_h = g_zoom_badge_max_w / 4;
+    }
 
     redraw_shutter();
     redraw_gallery();
+    redraw_flash();
     redraw_settings();
     redraw_zoom_badge();
+    invalidate_camera_overlay_locked();
 }
 
 extern "C" int touch_camera_overlay(int x, int y, int is_down) {
+    std::unique_lock<std::mutex> lock(g_overlay_mutex);
     if (g_surface == nullptr) {
         return 0;
     }
     const bool down = is_down != 0;
     const bool inside_shutter = g_shutter_enabled && point_in_circle(x, y, g_shutter_cx, g_shutter_cy, g_shutter_radius);
     const bool inside_gallery = point_in_rect(x, y, g_gallery_left, g_gallery_top, g_gallery_size);
+    const bool inside_flash = g_flash_available && point_in_rect(x, y, g_flash_left, g_flash_top, g_flash_size);
     const bool inside_settings = point_in_rect(x, y, g_settings_left, g_settings_top, g_settings_size);
-    const int inside_any = (inside_shutter || inside_gallery || inside_settings) ? 1 : 0;
+    const int inside_any = (inside_shutter || inside_gallery || inside_flash || inside_settings) ? 1 : 0;
 
     if (down) {
         if (g_active_control != ActiveControl::NONE) {
@@ -438,46 +582,62 @@ extern "C" int touch_camera_overlay(int x, int y, int is_down) {
             g_active_control = ActiveControl::SHUTTER;
             g_shutter_pressed = true;
             redraw_shutter();
+            restore_focus_if_visible();
         } else if (inside_gallery) {
             g_active_control = ActiveControl::GALLERY;
             g_gallery_pressed = true;
             redraw_gallery();
+            restore_focus_if_visible();
+        } else if (inside_flash) {
+            g_active_control = ActiveControl::FLASH;
+            g_flash_pressed = true;
+            redraw_flash();
+            restore_focus_if_visible();
         } else if (inside_settings) {
             g_active_control = ActiveControl::SETTINGS;
             g_settings_pressed = true;
             redraw_settings();
+            restore_focus_if_visible();
         }
         return inside_any;
     }
 
-    // ACTION_UP / ACTION_CANCEL: only fire if release lands back inside
-    // whichever button the gesture started on.
+    // ACTION_UP only fires if release lands back inside the button
+    // it started on. callback runs unlocked because it can
+    // call straight back into setFlashMode()/setShutterEnabled()
+    button_pressed_callback callback = nullptr;
     switch (g_active_control) {
         case ActiveControl::SHUTTER: {
             g_shutter_pressed = false;
             redraw_shutter();
             const bool inside = point_in_circle(x, y, g_shutter_cx, g_shutter_cy, g_shutter_radius);
-            if (g_shutter_enabled && inside && g_shutter_callback != nullptr) {
-                g_shutter_callback();
-            }
+            if (g_shutter_enabled && inside) callback = g_shutter_callback;
+            restore_focus_if_visible();
             break;
         }
         case ActiveControl::GALLERY: {
             g_gallery_pressed = false;
             redraw_gallery();
             const bool inside = point_in_rect(x, y, g_gallery_left, g_gallery_top, g_gallery_size);
-            if (inside && g_gallery_callback != nullptr) {
-                g_gallery_callback();
-            }
+            if (inside) callback = g_gallery_callback;
+            restore_focus_if_visible();
+            break;
+        }
+        case ActiveControl::FLASH: {
+            g_flash_pressed = false;
+            redraw_flash();
+            const bool inside = g_flash_available &&
+                point_in_rect(x, y, g_flash_left, g_flash_top, g_flash_size);
+            if (inside) callback = g_flash_callback;
+            restore_focus_if_visible();
             break;
         }
         case ActiveControl::SETTINGS: {
             g_settings_pressed = false;
             redraw_settings();
             const bool inside = point_in_rect(x, y, g_settings_left, g_settings_top, g_settings_size);
-            if (inside && g_settings_callback != nullptr) {
-                g_settings_callback();
-            }
+            if (inside) callback = g_settings_callback;
+            restore_focus_if_visible();
             break;
         }
         case ActiveControl::NONE:
@@ -485,10 +645,39 @@ extern "C" int touch_camera_overlay(int x, int y, int is_down) {
             break;
     }
     g_active_control = ActiveControl::NONE;
+    lock.unlock();
+    if (callback != nullptr) {
+        callback();
+    }
     return inside_any;
 }
 
+extern "C" void cancel_camera_overlay_touch() {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (g_surface == nullptr) return;
+    if (g_shutter_pressed) {
+        g_shutter_pressed = false;
+        redraw_shutter();
+    }
+    if (g_gallery_pressed) {
+        g_gallery_pressed = false;
+        redraw_gallery();
+    }
+    if (g_flash_pressed) {
+        g_flash_pressed = false;
+        redraw_flash();
+    }
+    if (g_settings_pressed) {
+        g_settings_pressed = false;
+        redraw_settings();
+    }
+    g_active_control = ActiveControl::NONE;
+    restore_focus_if_visible();
+    invalidate_camera_overlay_locked();
+}
+
 extern "C" void* get_camera_overlay_fb(int* out_width, int* out_height) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
     if (out_width != nullptr) {
         *out_width = g_width;
     }
@@ -498,30 +687,119 @@ extern "C" void* get_camera_overlay_fb(int* out_width, int* out_height) {
     return g_phy_fb;
 }
 
+extern "C" void* consume_camera_overlay_fb(int* out_width, int* out_height) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (g_display == nullptr || g_surface == nullptr) {
+        if (out_width != nullptr) *out_width = 0;
+        if (out_height != nullptr) *out_height = 0;
+        return nullptr;
+    }
+    // GuiLite tracks writes, this advances read index only when a
+    // write happened since last consume
+    return g_display->get_updated_fb(out_width, out_height);
+}
+
+extern "C" int copy_camera_overlay_fb(void* dst, int dst_stride, int dst_height) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (dst == nullptr || dst_stride <= 0 || dst_height <= 0 ||
+        g_display == nullptr || g_surface == nullptr) {
+        return 0;
+    }
+
+    // check the dest against our own geometry before get_updated_fb,
+    // that advances the read index even when we cant copy so a bad
+    // dest would swallow the dirty frame and never draw it
+    if (dst_height != g_height) return 0;
+    const uint64_t row_bytes64 = static_cast<uint64_t>(g_width) * 4u;
+    if (row_bytes64 > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+        static_cast<uint64_t>(dst_stride) < row_bytes64) {
+        return 0;
+    }
+
+    int fb_width = 0;
+    int fb_height = 0;
+    void* fb = g_display->get_updated_fb(&fb_width, &fb_height);
+    if (fb == nullptr || fb_width != g_width || fb_height != g_height) {
+        return 0;
+    }
+
+    const size_t row_bytes = static_cast<size_t>(row_bytes64);
+    auto* src = static_cast<const uint8_t*>(fb);
+    auto* out = static_cast<uint8_t*>(dst);
+    for (int row = 0; row < fb_height; ++row) {
+        memcpy(out + static_cast<size_t>(row) * static_cast<size_t>(dst_stride),
+               src + static_cast<size_t>(row) * row_bytes,
+               row_bytes);
+    }
+    return fb_width;
+}
+
+extern "C" void invalidate_camera_overlay() {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    invalidate_camera_overlay_locked();
+}
+
 extern "C" void set_shutter_pressed_callback(button_pressed_callback cb) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
     g_shutter_callback = cb;
 }
 
 extern "C" void set_gallery_pressed_callback(button_pressed_callback cb) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
     g_gallery_callback = cb;
 }
 
 extern "C" void set_settings_pressed_callback(button_pressed_callback cb) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
     g_settings_callback = cb;
 }
 
+extern "C" void set_flash_pressed_callback(button_pressed_callback cb) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    g_flash_callback = cb;
+}
+
+extern "C" void set_flash_available(int available) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    const bool new_val = available != 0;
+    if (new_val != g_flash_available) {
+        g_flash_available = new_val;
+        if (!new_val && g_active_control == ActiveControl::FLASH) {
+            g_flash_pressed = false;
+            g_active_control = ActiveControl::NONE;
+        }
+        redraw_flash();
+        restore_focus_if_visible();
+    }
+}
+
+extern "C" void set_flash_mode(int mode) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    const int clamped = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+    if (clamped != g_flash_mode) {
+        g_flash_mode = clamped;
+        redraw_flash();
+        restore_focus_if_visible();
+    }
+}
+
 extern "C" void set_shutter_enabled(int enabled) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (g_surface == nullptr) {
+        return;
+    }
     const bool new_val = enabled != 0;
     if (new_val != g_shutter_enabled) {
         g_shutter_enabled = new_val;
         redraw_shutter();
+        restore_focus_if_visible();
     }
 }
 
 extern "C" void set_zoom_ratio(float ratio) {
-    if (g_surface == nullptr) {
-        return;
-    }
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    // keep the ratio even before start, redraw_zoom_badge just no ops
+    // until the fb exists, otherwise an early camera zoom update is lost
     // Small dead zone so float jitter from the camera pipeline doesn't
     // trigger a redraw every frame.
     if (fabsf(ratio - g_zoom_ratio) < 0.05f) {
@@ -529,9 +807,11 @@ extern "C" void set_zoom_ratio(float ratio) {
     }
     g_zoom_ratio = ratio;
     redraw_zoom_badge();
+    restore_focus_if_visible();
 }
 
 extern "C" void show_focus_reticle(int x, int y) {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
     if (g_surface == nullptr) {
         return;
     }
@@ -544,9 +824,11 @@ extern "C" void show_focus_reticle(int x, int y) {
     g_focus_visible = true;
     g_focus_shown_at = std::chrono::steady_clock::now();
     draw_focus_reticle();
+    invalidate_camera_overlay_locked();
 }
 
 extern "C" void tick_camera_overlay() {
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
     if (g_surface == nullptr || !g_focus_visible) {
         return;
     }
@@ -557,5 +839,6 @@ extern "C" void tick_camera_overlay() {
         clear_focus_reticle_area(focus_reticle_radius());
         redraw_buttons_overlapping_focus_area(focus_reticle_radius());
         g_focus_visible = false;
+        invalidate_camera_overlay_locked();
     }
 }

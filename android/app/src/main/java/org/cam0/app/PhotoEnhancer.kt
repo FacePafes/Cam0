@@ -22,6 +22,11 @@ import kotlin.math.pow
  * horizontally blurred intermediate, and the final output see
  * [applyUnsharpMask]'s doc for how the naive four buffer version of
  * this was cut down to three.
+ *
+ * [enhance] takes the same nine floats as NativeBridge. native uses
+ * all nine, this Kotlin fallback only does the s curve (including
+ * shadows/highlights) and unsharp. vignette, clarity, local tone map
+ * and denoise are native only and ignored here
  */
 object PhotoEnhancer {
 
@@ -37,14 +42,25 @@ object PhotoEnhancer {
      * entirely and save a plainer copy) rather than this object
      * silently producing a half processed result.
      */
-    fun enhance(source: Bitmap, sCurveStrength: Float, sharpenAmount: Float, sharpenRadius: Int): Bitmap {
+    fun enhance(source: Bitmap, params: FloatArray): Bitmap {
+        val sCurveStrength = param(params, 0, 0f)
+        val sharpenAmount = param(params, 1, 0f)
+        val sharpenRadius = param(params, 2, 2f).coerceIn(1f, 8f).toInt()
+        val shadows = param(params, 3, 0f)
+        val highlights = param(params, 4, 0f)
+        // params 5..8 are native only
+        // native edits source in place and returns it, callers must not
+        // recycle it when it is the same bitmap
+        if (NativeBridge.enhanceBitmapInPlace(source, params)) {
+            return source
+        }
         val width = source.width
         val height = source.height
         val pixels = IntArray(width * height)
         source.getPixels(pixels, 0, width, 0, 0, width, height)
 
-        if (sCurveStrength > 0f) {
-            applySCurve(pixels, sCurveStrength)
+        if (sCurveStrength > 0f || shadows != 0f || highlights != 0f) {
+            applySCurve(pixels, sCurveStrength, shadows, highlights)
         }
         val output = if (sharpenAmount > 0f) {
             applyUnsharpMask(pixels, width, height, sharpenAmount, sharpenRadius)
@@ -57,6 +73,9 @@ object PhotoEnhancer {
         return result
     }
 
+    private fun param(params: FloatArray, index: Int, default: Float): Float =
+        if (index < params.size && params[index].isFinite()) params[index] else default
+
     // ---- S-curve ----
 
     /**
@@ -64,16 +83,22 @@ object PhotoEnhancer {
      * highlights while pivoting around mid grey, leaving black/mid-grey/
      * white fixed so it reads as "more contrast", not "different
      * exposure". [strength] 0 = no change, higher = punchier.
+     * [shadows]/[highlights] lift or cut toe/shoulder, both 0
+     * leaves the lut bitwise alone. same formula in
+     * photo_enhance.cpp so native and fallback agree
      */
-    private fun applySCurve(pixels: IntArray, strength: Float) {
+    private fun applySCurve(pixels: IntArray, strength: Float, shadows: Float, highlights: Float) {
         val gamma = (1f + strength).coerceIn(1f, 4f)
+        val toe = shadows.coerceIn(-1f, 1f) * 0.25f
+        val shoulder = highlights.coerceIn(-1f, 1f) * 0.25f
         val lut = IntArray(256) { i ->
             val x = i / 255f
-            val y = if (x < 0.5f) {
+            val base = if (x < 0.5f) {
                 0.5f * (2f * x).pow(gamma)
             } else {
                 1f - 0.5f * (2f * (1f - x)).pow(gamma)
             }
+            val y = base + toe * (1f - x) * (1f - x) + shoulder * x * x
             (y.coerceIn(0f, 1f) * 255f).toInt()
         }
         for (i in pixels.indices) {

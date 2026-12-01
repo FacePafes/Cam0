@@ -17,6 +17,7 @@ add_subdirectory(
 add_library(camera_overlay_jni SHARED
     jni_bridge.cpp
     jni_callback.cpp
+    photo_enhance.cpp
 )
 
 find_library(log-lib log)

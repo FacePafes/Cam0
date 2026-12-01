@@ -15,7 +15,13 @@ data class LinearAdjustments(
     val saturation: Float,
     val whiteBalanceRed: Float,
     val whiteBalanceGreen: Float,
-    val whiteBalanceBlue: Float
+    val whiteBalanceBlue: Float,
+    // defaults keep anything constructed directly on the shipped look
+    val contrast: Float = 1f,
+    val hueDegrees: Float = 0f,
+    val tintRed: Float = 0f,
+    val tintGreen: Float = 0f,
+    val tintBlue: Float = 0f
 ) {
     companion object {
         fun from(context: Context): LinearAdjustments = LinearAdjustments(
@@ -24,7 +30,12 @@ data class LinearAdjustments(
             saturation = ConfigStore.getSaturation(context),
             whiteBalanceRed = ConfigStore.getWhiteBalanceRed(context),
             whiteBalanceGreen = ConfigStore.getWhiteBalanceGreen(context),
-            whiteBalanceBlue = ConfigStore.getWhiteBalanceBlue(context)
+            whiteBalanceBlue = ConfigStore.getWhiteBalanceBlue(context),
+            contrast = ConfigStore.getContrast(context),
+            hueDegrees = ConfigStore.getHueDegrees(context),
+            tintRed = ConfigStore.getTintRed(context),
+            tintGreen = ConfigStore.getTintGreen(context),
+            tintBlue = ConfigStore.getTintBlue(context)
         )
     }
 }
@@ -37,22 +48,47 @@ object ColourAdjustments {
         val kg = gain * adjustments.whiteBalanceGreen.coerceIn(0f, 3f)
         val kb = gain * adjustments.whiteBalanceBlue.coerceIn(0f, 3f)
         val bias = adjustments.brightnessBias.coerceIn(-255f, 255f)
+        // tints are additive byte offsets in the same terms as brightness_bias
+        val biasR = bias + adjustments.tintRed.coerceIn(-255f, 255f)
+        val biasG = bias + adjustments.tintGreen.coerceIn(-255f, 255f)
+        val biasB = bias + adjustments.tintBlue.coerceIn(-255f, 255f)
         val result = ColorMatrix(
             floatArrayOf(
-                kr, 0f, 0f, 0f, bias,
-                0f, kg, 0f, 0f, bias,
-                0f, 0f, kb, 0f, bias,
+                kr, 0f, 0f, 0f, biasR,
+                0f, kg, 0f, 0f, biasG,
+                0f, 0f, kb, 0f, biasB,
                 0f, 0f, 0f, 1f, 0f
             )
         )
         val saturationMatrix = ColorMatrix().apply { setSaturation(adjustments.saturation.coerceIn(0f, 3f)) }
         result.postConcat(saturationMatrix)
+
+        val hue = adjustments.hueDegrees.coerceIn(-180f, 180f)
+        if (hue != 0f) {
+            result.postConcat(ColorMatrix().apply { setRotate(0, hue) })
+        }
+        val contrast = adjustments.contrast.coerceIn(0f, 3f)
+        if (contrast != 1f) {
+            // linear contrast around mid grey. 1.0 is identity so
+            // the shipped look gets no extra matrix
+            val translate = 128f * (1f - contrast)
+            result.postConcat(
+                ColorMatrix(
+                    floatArrayOf(
+                        contrast, 0f, 0f, 0f, translate,
+                        0f, contrast, 0f, 0f, translate,
+                        0f, 0f, contrast, 0f, translate,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
         return result
     }
 
     private fun previewMatrix(adjustments: LinearAdjustments, sCurveStrength: Float): ColorMatrix {
         val result = baseMatrix(adjustments)
-        val contrastFactor = (1f + sCurveStrength).coerceIn(1f, 3f)
+        val contrastFactor = (1f + sCurveStrength).coerceIn(1f, 4f)
         val translate = 128f * (1f - contrastFactor)
         val contrastMatrix = ColorMatrix(
             floatArrayOf(
@@ -75,8 +111,15 @@ object ColourAdjustments {
     }
 
     /**
+     * 20 floats from Android's ColorMatrix, for the native capture path
+     * [adjustments] has contrast/hue/tint too, so this is the full
+     * colour stage, s curve and pixel passes stay native
+     */
+    fun captureMatrix(adjustments: LinearAdjustments): FloatArray = baseMatrix(adjustments).getArray()
+
+    /**
      * Puts adjustments into a new bitmap. Purposefully leaving the
-     * tone curve/sharpening to PhotoEnhancer.kt.
+     * tone curve/sharpening to PhotoEnhancer.kt, used by the fallback path
      */
     fun applyToBitmap(source: Bitmap, adjustments: LinearAdjustments): Bitmap {
         val output = Bitmap.createBitmap(source.width, source.height, source.config ?: Bitmap.Config.ARGB_8888)

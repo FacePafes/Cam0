@@ -24,10 +24,18 @@ object PendingCaptureStore {
     private const val DIR_NAME = "pending_captures"
 
     /** Stages [jpegBytes] to durable storage before any processing happens. Returns an id to refer back to it. */
-    fun stage(context: Context, jpegBytes: ByteArray, rotationDegrees: Int): String {
+    fun stage(
+        context: Context,
+        jpegBytes: ByteArray,
+        rotationDegrees: Int,
+        settingsText: String
+    ): String {
         val id = UUID.randomUUID().toString()
-        jpegFile(context, id).writeBytes(jpegBytes)
+        // jpg is the commit marker, listPendingIds looks for it, so write
+        // it last. a kill before that just leaves orphan sidecars.
         rotationFile(context, id).writeText(rotationDegrees.toString())
+        settingsFile(context, id).writeText(settingsText)
+        jpegFile(context, id).writeBytes(jpegBytes)
         return id
     }
 
@@ -37,10 +45,14 @@ object PendingCaptureStore {
     fun readRotationDegrees(context: Context, id: String): Int =
         rotationFile(context, id).takeIf { it.exists() }?.readText()?.toIntOrNull() ?: 0
 
+    fun readSettings(context: Context, id: String): String? =
+        settingsFile(context, id).takeIf { it.exists() }?.readText()
+
     /** Call once a capture is safely written to its real destination (or is confirmed unrecoverable). */
     fun remove(context: Context, id: String) {
         jpegFile(context, id).delete()
         rotationFile(context, id).delete()
+        settingsFile(context, id).delete()
     }
 
     /** Any id still here didn't make it to a final save the last time the app ran. */
@@ -51,6 +63,7 @@ object PendingCaptureStore {
 
     private fun jpegFile(context: Context, id: String) = File(pendingDir(context), "$id.jpg")
     private fun rotationFile(context: Context, id: String) = File(pendingDir(context), "$id.rotation")
+    private fun settingsFile(context: Context, id: String) = File(pendingDir(context), "$id.settings")
 
     private fun pendingDir(context: Context): File =
         File(context.filesDir, DIR_NAME).apply { mkdirs() }
